@@ -20,7 +20,7 @@ jobs:
     env:
       PARENT_BRANCH: main
       OPENSEARCH_JAVA_OPTS: -Xms1g -Xmx1g
-    timeout-minutes: 45
+    timeout-minutes: 15
     # PowerShell splits an unquoted -Dfoo.bar=baz at the dot, so Maven runs under bash where it can.
     defaults:
       run:
