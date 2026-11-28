@@ -18,7 +18,9 @@ package org.codelibs.fess.setup;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
+import java.io.Reader;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -27,6 +29,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -129,8 +132,9 @@ public final class FessSetup {
 
               check [--url <engine url>] [--playwright] [--dest <dir>]
                   Report on the installation: the engine, its plugins, the dictionary paths its
-                  indices record, and the installed plugins. Exit 0 when everything is in order,
-                  1 when something is wrong.
+                  indices record, whether the admin user still has a password that
+                  password.invalid.admin.passwords lists, and the installed plugins. Exit 0 when
+                  everything is in order, 1 when something is wrong.
 
               init [--admin-password <password>] [--cipher-key <key>] [--config <file>] [--force]
                   Set the initial password of the admin user (index.user.initial_password) and the
@@ -896,6 +900,7 @@ public final class FessSetup {
                     Diagnostics.distinctLines(Downloader.readString(URI.create(url + "/_cat/plugins?h=component")))));
             checks.add(configsync(url));
             checks.addAll(dictionaryPaths(url));
+            checks.add(adminPassword(url));
         } catch (final SetupException e) {
             // Every later engine check would repeat this one failure, so stop after saying it.
             checks.add(new Diagnostics.Check(Diagnostics.Status.FAIL, "reachable",
@@ -943,6 +948,30 @@ public final class FessSetup {
         } catch (final SetupException e) {
             return List
                     .of(new Diagnostics.Check(Diagnostics.Status.WARN, "index dictionary paths", "not checked (" + e.getMessage() + ")"));
+        }
+    }
+
+    private static Diagnostics.Check adminPassword(final String url) {
+        final Path config = ConfigInitializer.defaultConfig(Path.of(fessHome()));
+        try {
+            final Properties properties = new Properties();
+            try (Reader reader = Files.newBufferedReader(config, StandardCharsets.UTF_8)) {
+                properties.load(reader);
+            } catch (final IOException e) {
+                throw new SetupException("Failed to read " + config, e);
+            }
+            final List<String> listed = Diagnostics.listedPasswords(properties.getProperty("password.invalid.admin.passwords"));
+            if (listed.isEmpty()) {
+                return new Diagnostics.Check(Diagnostics.Status.OK, "admin password",
+                        "not checked: password.invalid.admin.passwords is empty");
+            }
+            final String index = properties.getProperty("index.user.index", "fess_user").trim() + ".user";
+            // a 404 is an installation that has not started yet, so there is no admin user to check
+            final String answer = Downloader.readStringIfPresent(
+                    URI.create(url + "/" + index + "/_search?q=name:" + Diagnostics.ADMIN_USER + "&size=1&_source=password"));
+            return Diagnostics.adminPassword(answer, listed, properties.getProperty("app.digest.algorithm"));
+        } catch (final SetupException e) {
+            return new Diagnostics.Check(Diagnostics.Status.WARN, "admin password", "not checked (" + e.getMessage() + ")");
         }
     }
 

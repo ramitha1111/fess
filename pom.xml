@@ -338,7 +338,8 @@
 						     on the path. It is packaged on its own so that `java -jar` needs no classpath
 						     assembly: bin/fess sets FESS_CLASSPATH to lib/classes, which does not hold the
 						     webapp's jars. SetupPackageDependencyTest keeps the package free of anything
-						     but the JDK, so this jar needs no Class-Path entries either. -->
+						     but the JDK and the vendored BCrypt (itself JDK only, and packaged here for the
+						     admin password check), so this jar needs no Class-Path entries either. -->
 						<id>fess-setup-jar</id>
 						<phase>package</phase>
 						<goals>
@@ -348,6 +349,7 @@
 							<classifier>setup</classifier>
 							<includes>
 								<include>org/codelibs/fess/setup/**</include>
+								<include>org/codelibs/fess/crypto/bcrypt/**</include>
 								<include>fess-setup.properties</include>
 							</includes>
 							<archive>

@@ -16,16 +16,23 @@
 package org.codelibs.fess.setup;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Stream;
 import java.util.zip.ZipFile;
+
+import org.codelibs.fess.crypto.bcrypt.BCrypt;
 
 /**
  * The checks behind {@code fess-setup check}.
@@ -325,6 +332,137 @@ public final class Diagnostics {
         }
         final char drive = Character.toUpperCase(path.charAt(0));
         return drive >= 'A' && drive <= 'Z';
+    }
+
+    /** The user that Fess creates with {@code index.user.initial_password} when it creates the user index. */
+    public static final String ADMIN_USER = "admin";
+
+    private static final String ADMIN_PASSWORD = "admin password";
+
+    /**
+     * Returns the entries of {@code password.invalid.admin.passwords}, the way Fess reads them: one
+     * per line, trimmed, blank lines left out.
+     *
+     * @param value the value of the property, or {@code null} when it is not set
+     * @return the listed passwords
+     */
+    public static List<String> listedPasswords(final String value) {
+        if (value == null) {
+            return List.of();
+        }
+        return Stream.of(value.split("\n")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+    }
+
+    /**
+     * Reports whether the {@code admin} user still has a password that
+     * {@code password.invalid.admin.passwords} lists, such as the shipped {@code admin}.
+     *
+     * <p>The stored hash is checked, not {@code index.user.initial_password}, which Fess reads only
+     * when it creates the user index. The hash formats are the ones Fess itself verifies without a
+     * plugin: {@code {bcrypt}} and the unprefixed hex digest of {@code app.digest.algorithm} from the
+     * releases before it. A hash of another format is reported as not checked. Neither the listed
+     * passwords nor the hash are part of the report.</p>
+     *
+     * @param searchJson the answer of a search of the user index for the {@code admin} user, or
+     *            {@code null} when the user index does not exist
+     * @param listed the passwords {@code password.invalid.admin.passwords} lists, from
+     *            {@link #listedPasswords(String)}
+     * @param digestAlgorithm {@code app.digest.algorithm}, or {@code null}
+     * @return the check
+     * @throws SetupException if the answer is not JSON
+     */
+    public static Check adminPassword(final String searchJson, final List<String> listed, final String digestAlgorithm)
+            throws SetupException {
+        if (searchJson == null) {
+            return new Check(Status.OK, ADMIN_PASSWORD,
+                    "not checked: there is no user index yet (Fess creates the admin user with index.user.initial_password at its first start)");
+        }
+        if (!(JsonReader.parse(searchJson) instanceof final Map<?, ?> answer)) {
+            throw new SetupException("The user search answer is not a JSON object");
+        }
+        final String stored = storedPassword(answer);
+        if (stored == null) {
+            return new Check(Status.OK, ADMIN_PASSWORD, "not checked: there is no " + ADMIN_USER + " user");
+        }
+        boolean matched = false;
+        for (final String password : listed) {
+            final Boolean matches = matchesStored(password, stored, digestAlgorithm);
+            if (matches == null) {
+                return new Check(Status.OK, ADMIN_PASSWORD,
+                        "not checked: the password of the " + ADMIN_USER + " user is stored in a format fess-setup cannot verify");
+            }
+            matched |= matches;
+        }
+        if (matched) {
+            return new Check(Status.WARN, ADMIN_PASSWORD,
+                    "the " + ADMIN_USER + " user still has a password listed in password.invalid.admin.passwords (sign in as " + ADMIN_USER
+                            + " and set a new password when asked, or change it from another admin account on the Users page;"
+                            + " for a new installation, set index.user.initial_password with fess-setup init before the first start)");
+        }
+        return new Check(Status.OK, ADMIN_PASSWORD, "not one of the " + listed.size() + " listed in password.invalid.admin.passwords");
+    }
+
+    /** The password of the first hit of a search answer, or null when there is none. */
+    private static String storedPassword(final Map<?, ?> answer) {
+        if (answer.get("hits") instanceof final Map<?, ?> hits && hits.get("hits") instanceof final List<?> list && !list.isEmpty()
+                && list.get(0) instanceof final Map<?, ?> hit && hit.get("_source") instanceof final Map<?, ?> source
+                && source.get("password") instanceof final String password && !password.isEmpty()) {
+            return password;
+        }
+        return null;
+    }
+
+    /**
+     * Returns whether a password matches a stored hash, as Fess's PasswordHashHelper decides it for
+     * the formats it verifies without a plugin.
+     *
+     * @param password the plain-text password
+     * @param stored the stored value: {@code {id}hash}, or a legacy hex digest without a prefix
+     * @param digestAlgorithm {@code app.digest.algorithm}, which names the legacy digest
+     * @return whether it matches, or {@code null} when the hash has an id other than {@code bcrypt}
+     */
+    static Boolean matchesStored(final String password, final String stored, final String digestAlgorithm) {
+        final int end = stored.startsWith("{") ? stored.indexOf('}') : -1;
+        if (end < 0) {
+            return matchesDigest(password, stored, digestAlgorithm);
+        }
+        if (!"bcrypt".equals(stored.substring(1, end))) {
+            // another encoder, supplied by a plugin that only the running Fess has
+            return null;
+        }
+        String hash = stored.substring(end + 1);
+        // the vendored BCrypt reads $2a$ only; Fess reads $2b$ and $2y$ hashes as $2a$ too
+        if (hash.startsWith("$2b$") || hash.startsWith("$2y$")) {
+            hash = "$2a$" + hash.substring(4);
+        }
+        try {
+            return BCrypt.checkpw(password, hash);
+        } catch (final RuntimeException e) {
+            // a malformed hash, which no password matches: BCrypt throws more than IllegalArgumentException for one
+            // (an empty hash fails with StringIndexOutOfBoundsException), and PasswordHashHelper treats any of them as no match
+            return false;
+        }
+    }
+
+    private static boolean matchesDigest(final String password, final String stored, final String digestAlgorithm) {
+        if (digestAlgorithm == null) {
+            return false;
+        }
+        final String name = switch (digestAlgorithm.toLowerCase(Locale.ROOT)) {
+        case "sha256", "sha-256" -> "SHA-256";
+        case "sha512", "sha-512" -> "SHA-512";
+        case "md5" -> "MD5";
+        default -> null;
+        };
+        if (name == null) {
+            return false;
+        }
+        try {
+            final byte[] expected = HexFormat.of().parseHex(stored);
+            return MessageDigest.isEqual(MessageDigest.getInstance(name).digest(password.getBytes(StandardCharsets.UTF_8)), expected);
+        } catch (final IllegalArgumentException | NoSuchAlgorithmException e) {
+            return false;
+        }
     }
 
     /**

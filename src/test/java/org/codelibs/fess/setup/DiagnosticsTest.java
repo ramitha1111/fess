@@ -21,15 +21,18 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+import org.codelibs.fess.crypto.bcrypt.BCrypt;
 import org.codelibs.fess.setup.Diagnostics.Check;
 import org.codelibs.fess.setup.Diagnostics.Status;
 import org.junit.jupiter.api.Test;
@@ -449,6 +452,87 @@ public class DiagnosticsTest {
         assertEquals(List.of("a\"b", "c\\d", "e/f", "\u00e9", "1", "true"),
                 JsonReader.parse(" [\"a\\\"b\", \"c\\\\d\", \"e\\/f\", \"\\u00e9\", 1, true] "));
         assertEquals(Map.of("k", List.of()), JsonReader.parse("{\"k\":[]}"));
+    }
+
+    /** The shipped value continues on the next line, which a line-based reader would take for a lone backslash. */
+    @Test
+    public void test_listedPasswords_readsTheShippedConfiguration() throws Exception {
+        final Properties properties = new Properties();
+        try (Reader reader = Files.newBufferedReader(Path.of("src/main/resources/fess_config.properties"), StandardCharsets.UTF_8)) {
+            properties.load(reader);
+        }
+        assertEquals(List.of("admin"), Diagnostics.listedPasswords(properties.getProperty("password.invalid.admin.passwords")));
+    }
+
+    @Test
+    public void test_listedPasswords() {
+        assertEquals(List.of("admin", "changeme"), Diagnostics.listedPasswords(" admin \n\n changeme\n"));
+        assertEquals(List.of(), Diagnostics.listedPasswords(""));
+        assertEquals(List.of(), Diagnostics.listedPasswords(" \n "));
+        assertEquals(List.of(), Diagnostics.listedPasswords(null));
+    }
+
+    private static String userSearch(final String password) {
+        return "{\"took\":1,\"hits\":{\"total\":{\"value\":1},\"hits\":[{\"_index\":\"fess_user.user\",\"_id\":\"YWRtaW4=\","
+                + "\"_source\":{\"password\":\"" + password + "\"}}]}}";
+    }
+
+    private static String bcrypt(final String password) {
+        // the lowest cost keeps the test fast; the cost is read from the hash when it is verified
+        return "{bcrypt}" + BCrypt.hashpw(password, BCrypt.gensalt(4));
+    }
+
+    @Test
+    public void test_adminPassword_listedIsAWarning() throws Exception {
+        final String stored = bcrypt("Listed-Secret1");
+        final Check check = Diagnostics.adminPassword(userSearch(stored), List.of("admin", "Listed-Secret1"), "sha256");
+        assertEquals(Status.WARN, check.status());
+        assertEquals("admin password", check.name());
+        assertTrue(check.detail().contains("still has a password listed in password.invalid.admin.passwords"), check.detail());
+        assertTrue(check.detail().contains("sign in as admin and set a new password when asked"), check.detail());
+        assertTrue(check.detail().contains("from another admin account on the Users page"), check.detail());
+        assertTrue(check.detail().contains("index.user.initial_password with fess-setup init"), check.detail());
+        assertFalse(check.detail().contains("Listed-Secret1"), check.detail());
+        assertFalse(check.detail().contains(stored.substring("{bcrypt}".length())), check.detail());
+    }
+
+    @Test
+    public void test_adminPassword_otherVersionsAndTheLegacyDigest() throws Exception {
+        // $2y$ (PHP, htpasswd -B) computes the same hash as $2a$, which Fess also accepts
+        final String php = "{bcrypt}$2y$" + BCrypt.hashpw("admin", BCrypt.gensalt(4)).substring(4);
+        assertEquals(Status.WARN, Diagnostics.adminPassword(userSearch(php), List.of("admin"), null).status());
+        // sha256("admin") as a release before BCrypt stored it, hex in either case
+        final String sha256 = "8c6976e5b5410415bde908bd4dee15dfb167a9c873fc4bb8a81f6f2ab448a918";
+        assertEquals(Status.WARN, Diagnostics.adminPassword(userSearch(sha256), List.of("admin"), "sha256").status());
+        assertEquals(Status.WARN, Diagnostics.adminPassword(userSearch(sha256.toUpperCase()), List.of("admin"), "SHA-256").status());
+        // the digest is not read under another algorithm, as Fess does not
+        assertEquals(Status.OK, Diagnostics.adminPassword(userSearch(sha256), List.of("admin"), "sha512").status());
+    }
+
+    @Test
+    public void test_adminPassword_changedIsOk() throws Exception {
+        final Check check = Diagnostics.adminPassword(userSearch(bcrypt("A-new-password-9")), List.of("admin", "changeme"), "sha256");
+        assertEquals(Status.OK, check.status());
+        assertEquals("not one of the 2 listed in password.invalid.admin.passwords", check.detail());
+        assertEquals(Status.OK, Diagnostics.adminPassword(userSearch("{bcrypt}not-a-hash"), List.of("admin"), "sha256").status());
+    }
+
+    @Test
+    public void test_adminPassword_notChecked() throws Exception {
+        final Check noIndex = Diagnostics.adminPassword(null, List.of("admin"), "sha256");
+        assertEquals(Status.OK, noIndex.status());
+        assertTrue(noIndex.detail().startsWith("not checked: there is no user index yet"), noIndex.detail());
+
+        final Check noUser = Diagnostics.adminPassword("{\"hits\":{\"total\":{\"value\":0},\"hits\":[]}}", List.of("admin"), "sha256");
+        assertEquals(Status.OK, noUser.status());
+        assertEquals("not checked: there is no admin user", noUser.detail());
+
+        // an encoder that a plugin supplies to Fess
+        final Check plugin = Diagnostics.adminPassword(userSearch("{pbkdf2}abc"), List.of("admin"), "sha256");
+        assertEquals(Status.OK, plugin.status());
+        assertTrue(plugin.detail().contains("cannot verify"), plugin.detail());
+
+        assertThrows(SetupException.class, () -> Diagnostics.adminPassword("<html>", List.of("admin"), "sha256"));
     }
 
     @Test

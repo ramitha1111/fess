@@ -48,9 +48,26 @@ public class SetupPackageDependencyTest {
                 || imported.startsWith("org.xml.sax");
     }
 
+    /**
+     * The vendored BCrypt goes into the setup jar beside this package (the fess-setup-jar execution
+     * in pom.xml), so that {@code check} can verify the admin user's password hash.
+     */
+    private static final String BCRYPT_PACKAGE = "org.codelibs.fess.crypto.bcrypt.";
+
     @Test
     public void test_onlyJdkImports() throws IOException {
-        final Path dir = Path.of("src/main/java/org/codelibs/fess/setup");
+        assertOnlyJdkImports(Path.of("src/main/java/org/codelibs/fess/setup"), "org.codelibs.fess.setup.", BCRYPT_PACKAGE);
+    }
+
+    /**
+     * The setup package may import the vendored BCrypt only because that, too, needs nothing but the JDK.
+     */
+    @Test
+    public void test_bcryptHasOnlyJdkImports() throws IOException {
+        assertOnlyJdkImports(Path.of("src/main/java/org/codelibs/fess/crypto/bcrypt"), BCRYPT_PACKAGE);
+    }
+
+    private static void assertOnlyJdkImports(final Path dir, final String... allowedPrefixes) throws IOException {
         assertTrue(Files.isDirectory(dir), dir.toAbsolutePath() + " must exist");
 
         final List<String> violations = new ArrayList<>();
@@ -67,13 +84,13 @@ public class SetupPackageDependencyTest {
                     continue;
                 }
                 final String imported = trimmed.substring("import ".length()).replace("static ", "").replace(";", "").trim();
-                if (isJdkPackage(imported) || imported.startsWith("org.codelibs.fess.setup.")) {
+                if (isJdkPackage(imported) || Stream.of(allowedPrefixes).anyMatch(imported::startsWith)) {
                     continue;
                 }
                 violations.add(source.getFileName() + ": " + imported);
             }
         }
-        assertTrue(violations.isEmpty(), "org.codelibs.fess.setup must depend on the JDK only, but found: " + violations);
+        assertTrue(violations.isEmpty(), dir + " must depend on the JDK only, but found: " + violations);
     }
 
     /**
