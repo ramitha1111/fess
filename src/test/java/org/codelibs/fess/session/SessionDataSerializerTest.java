@@ -256,6 +256,7 @@ public class SessionDataSerializerTest extends UnitFessTestCase {
         assertEquals(List.of("group1"), Arrays.asList(user.getGroupNames()));
         assertEquals("sales", user.getAttributes().get("department"));
         assertEquals(Long.valueOf(1234L), user.getPasswordChangedAt());
+        assertFalse(restored.isPasswordChangeRequired());
 
         // the credentials are not in the bytes; the user name that is, which proves the search works
         assertTrue(contains(bytes, "alice"));
@@ -536,6 +537,53 @@ public class SessionDataSerializerTest extends UnitFessTestCase {
 
         assertNull(other.fromBytes(bytes));
         assertEquals("v", serializer.fromBytes(bytes).get("k"));
+    }
+
+    @Test
+    public void test_roundTrip_userBean_passwordChangeRequired() {
+        final FessUserBean bean = new FessUserBean(newUser());
+        bean.setPasswordChangeRequired(true);
+
+        final FessUserBean restored = (FessUserBean) roundTrip("u", bean).get("u");
+
+        assertTrue(restored.isPasswordChangeRequired());
+        assertEquals("alice", restored.getUserId());
+    }
+
+    @Test
+    public void test_userBean_ofTheFirstFormat_isNotRead() {
+        // A session stored before the mark was written must not be read as one whose password need not
+        // be changed: the whole session is dropped and the user logs in again.
+        final FessUserBean bean = new FessUserBean(newUser());
+        final byte[] bytes = serializer.toBytes(Map.of("u", bean));
+        assertEquals(2, SessionDataSerializer.FORMAT_NUMBER);
+        bytes[0] = 1;
+
+        assertNull(serializer.fromBytes(bytes));
+    }
+
+    @Test
+    public void test_userBean_withoutTheMark_isDropped() {
+        // the layout of the first format under the header of this one: the mark is missing, so the bean is not read
+        final Kryo kryo = hostileKryo();
+        final Consumer<Output> oldFields = o -> {
+            kryo.writeClassAndObject(o, newUser());
+            o.writeBoolean(false); // passwordChangedAt
+            o.writeBoolean(false); // loginTime
+            o.writeBoolean(false); // userCheckTime
+            o.writeString(null);
+            o.writeString(null);
+            o.writeString(null);
+        };
+
+        assertDropped("a user bean without the mark", blob(FessUserBean.class, oldFields));
+
+        // the same fields with the mark are read, so it is the mark that is missing above
+        final Map<String, byte[]> blobs = new LinkedHashMap<>();
+        blobs.put("u", blob(FessUserBean.class, oldFields.andThen(o -> o.writeBoolean(true))));
+        final FessUserBean restored = (FessUserBean) serializer.fromBytes(container(blobs)).get("u");
+        assertEquals("alice", restored.getUserId());
+        assertTrue(restored.isPasswordChangeRequired());
     }
 
     @Test

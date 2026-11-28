@@ -118,8 +118,11 @@ public class SessionDataSerializer {
     /**
      * The number of the layout of the bytes written. Increase it when the layout or a serializer below
      * changes in a way that older bytes cannot be read.
+     *
+     * <p>2: {@link FessUserBeanSerializer} writes whether the password must be changed first. A session of
+     * format 1 is not read as one that need not: it is dropped, and its user logs in again.</p>
      */
-    protected static final int FORMAT_NUMBER = 1;
+    protected static final int FORMAT_NUMBER = 2;
 
     /**
      * The session attribute that {@code LoginAction} fills with the password a user logged in with when it
@@ -1073,6 +1076,7 @@ public class SessionDataSerializer {
             output.writeString(bean.getLastestSyncCheckTime().map(LocalDateTime::toString).orElse(null));
             output.writeString(bean.getUserLocale().map(Locale::toLanguageTag).orElse(null));
             output.writeString(bean.getUserTimeZone().map(TimeZone::getID).orElse(null));
+            output.writeBoolean(bean.isPasswordChangeRequired());
         }
 
         @Override
@@ -1093,6 +1097,7 @@ public class SessionDataSerializer {
             if (timeZone != null) {
                 bean.manageUserTimeZone(TimeZone.getTimeZone(timeZone));
             }
+            bean.setPasswordChangeRequired(input.readBoolean());
             return bean;
         }
     }
